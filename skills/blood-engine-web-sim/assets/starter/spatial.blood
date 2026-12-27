@@ -1,0 +1,146 @@
+namespace engine_blood
+
+pub const NONE: u32 = 0xFFFF_FFFFu32
+
+/// One entity. `std.SoA` stores each field in its own Vec, so hot loops touch only what they read.
+@derive(Copy, std.SoA)
+pub struct Ent {
+    x: f32, y: f32, z: f32,
+    prev_x: f32, prev_y: f32, prev_z: f32,
+    vx: f32, vy: f32, vz: f32,
+    yaw: f32, prev_yaw: f32, scale: f32,
+    mesh: u32, team: u32, gen: u32, active: u8,
+}
+
+/// Fixed-capacity slots. A slot never moves while its entity lives, so its id stays stable.
+pub struct World {
+    ents: Ent.SoA,
+    free: Vec<u32>,
+    cap: u32,
+    live: u32,
+}
+
+pub fn World.new(cap: u32) -> World {
+    let ents = Ent.SoA.with_capacity(cap.to_u64())
+    let free = Vec.with_capacity<u32>(cap.to_u64())
+    for i in 0u32..cap {
+        ents.push(Ent {
+            x: 0.0f32, y: 0.0f32, z: 0.0f32,
+            prev_x: 0.0f32, prev_y: 0.0f32, prev_z: 0.0f32,
+            vx: 0.0f32, vy: 0.0f32, vz: 0.0f32,
+            yaw: 0.0f32, prev_yaw: 0.0f32, scale: 1.0f32,
+            mesh: 0u32, team: 0u32, gen: 0u32, active: 0u8,
+        })
+        free.push(cap - 1u32 - i)
+    }
+    World { ents: move ents, free: move free, cap: cap, live: 0u32 }
+}
+
+/// Returns the slot, or NONE when full. `prev` starts equal to `pos`, so spawns never streak.
+pub fn World.spawn(mut w: World, x: f32, y: f32, z: f32, mesh: u32, team: u32) -> u32 {
+    let slot: u32 = w.free.pop() ?? NONE
+    if slot == NONE { return NONE }
+    let i = slot.to_u64()
+    let e = w.ents.view_of_mut()
+    e.x[i] = x
+    e.y[i] = y
+    e.z[i] = z
+    e.prev_x[i] = x
+    e.prev_y[i] = y
+    e.prev_z[i] = z
+    e.vx[i] = 0.0f32
+    e.vy[i] = 0.0f32
+    e.vz[i] = 0.0f32
+    e.yaw[i] = 0.0f32
+    e.prev_yaw[i] = 0.0f32
+    e.scale[i] = 1.0f32
+    e.mesh[i] = mesh
+    e.team[i] = team
+    e.active[i] = 1u8
+    w.live = w.live + 1u32
+    slot
+}
+
+pub fn World.despawn(mut w: World, slot: u32) {
+    let i = slot.to_u64()
+    if w.ents.active[i] == 0u8 { return }
+    let e = w.ents.view_of_mut()
+    e.active[i] = 0u8
+    e.gen[i] = (e.gen[i] + 1u32) % 256u32
+    w.free.push(slot)
+    w.live = w.live - 1u32
+}
+
+/// Slot plus generation. Stays under 2^24, so it survives a trip through an f32 column.
+pub fn World.id_of(w: World, slot: u32) -> u32 {
+    w.ents.gen[slot.to_u64()] * 65536u32 + slot
+}
+
+/// Uniform XZ grid over a square world. Units are whatever the source game uses.
+pub struct Grid {
+    half: f32,
+    cell: f32,
+    dim: u32,
+    head: Vec<u32>,
+    next: Vec<u32>,
+}
+
+pub fn Grid.new(half: f32, cell: f32, cap: u32) -> Grid requires half > 0.0f32 && cell > 0.0f32 {
+    let cells: u32 = std.f32.ceil(half * 2.0f32 / cell).to_u32()
+    let dim: u32 = std.num.clamp(cells, 1u32, 1024u32)
+    let n = dim.to_u64()
+    Grid {
+        half: half,
+        cell: std.f32.max(cell, half * 2.0f32 / dim.to_f32()),
+        dim: dim,
+        head: Vec.filled(n * n, NONE),
+        next: Vec.filled(cap.to_u64(), NONE),
+    }
+}
+
+@inline
+fn Grid.coord(g: Grid, v: f32) -> u32 {
+    let c: i32 = ((v + g.half) / g.cell).to_i32()
+    std.num.clamp(c, 0i32, g.dim.to_i32() - 1i32).to_u32()
+}
+
+/// Rebuild once per tick, after movement.
+pub fn Grid.rebuild(mut g: Grid, w: World) {
+    for h in mut g.head { h = NONE }
+    for s in 0u32..w.cap {
+        let i = s.to_u64()
+        if w.ents.active[i] == 0u8 { continue }
+        let c = (g.coord(w.ents.z[i]) * g.dim + g.coord(w.ents.x[i])).to_u64()
+        g.next[i] = g.head[c]
+        g.head[c] = s
+    }
+}
+
+/// Nearest live entity on another team within `radius`. Ties go to the lowest slot, so replays match.
+pub fn Grid.nearest_enemy(g: Grid, w: World, x: f32, z: f32, radius: f32, team: u32) -> u32 {
+    let best: u32 = NONE
+    let best_d: f32 = radius * radius
+    let x0 = g.coord(x - radius)
+    let x1 = g.coord(x + radius)
+    let z0 = g.coord(z - radius)
+    let z1 = g.coord(z + radius)
+    for cz in z0..=z1 {
+        for cx in x0..=x1 {
+            let s: u32 = g.head[(cz * g.dim + cx).to_u64()]
+            while s != NONE {
+                let i = s.to_u64()
+                if w.ents.team[i] != team {
+                    let dx = w.ents.x[i] - x
+                    let dz = w.ents.z[i] - z
+                    let d = dx * dx + dz * dz
+                    if d < best_d || (d == best_d && s < best) {
+                        best = s
+                        best_d = d
+                    }
+                }
+                s = g.next[i]
+            }
+        }
+    }
+    best
+}

@@ -1,0 +1,47 @@
+namespace engine_blood
+
+/// Fixed-step clock. `hz` and `max_substeps` come from PARITY.md, never from a default.
+@derive(Copy)
+pub struct Clock { step: f64, max_substeps: u32, acc: f64, tick: u32 }
+
+pub fn Clock.new(hz: f64, max_substeps: u32) -> Clock requires hz > 0.0f64 {
+    Clock { step: 1.0f64 / hz, max_substeps: max_substeps, acc: 0.0f64, tick: 0u32 }
+}
+
+/// Bank one render frame of time and return how many ticks to run now. Often 0 on fast displays.
+pub fn Clock.advance(mut c: Clock, frame_dt: f64) -> u32 {
+    c.acc = c.acc + frame_dt
+    let steps: u32 = 0u32
+    // The epsilon keeps N frames of exactly 1/N tick from landing a hair short.
+    while c.acc + 0.000000001f64 >= c.step && steps < c.max_substeps {
+        c.acc = c.acc - c.step
+        steps = steps + 1u32
+    }
+    if c.acc < 0.0f64 { c.acc = 0.0f64 }
+    // Drop time we could not simulate, so a slow frame cannot snowball.
+    if c.acc >= c.step { c.acc = 0.0f64 }
+    steps
+}
+
+/// Blend factor between the previous and current tick, in 0..1.
+pub fn Clock.alpha(c: Clock) -> f32 {
+    (c.acc / c.step).to_f32()
+}
+
+/// Bit-exact match for the common JS `mulberry32`. Swap in the source game's own RNG when porting.
+@derive(Copy)
+pub struct Rng { state: u32 }
+
+@overflow(wrap)
+pub fn Rng.next_u32(mut r: Rng) -> u32 {
+    r.state = r.state + 0x6D2B79F5u32
+    let a: u32 = r.state
+    let t: u32 = (a ^ (a >> 15u32)) * (a | 1u32)
+    t = (t + (t ^ (t >> 7u32)) * (t | 61u32)) ^ t
+    t ^ (t >> 14u32)
+}
+
+/// Same value as JS `mulberry32()`, in 0..1, kept in f64 so it matches exactly.
+pub fn Rng.next_unit(mut r: Rng) -> f64 {
+    r.next_u32().to_f64() / 4294967296.0f64
+}

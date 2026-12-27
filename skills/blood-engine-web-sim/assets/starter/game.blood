@@ -1,0 +1,190 @@
+namespace engine_blood
+
+// Placeholder rules: a player walks, drifters bounce, fire removes the nearest drifter.
+// Replace `Engine.tick` with the source game's rules. Keep the frame, event and pack code.
+
+pub const IN_STRIDE: u64 = 8u64
+pub const INST_STRIDE: u64 = 20u64
+pub const EVENT_STRIDE: u64 = 8u64
+pub const STATS_LEN: u64 = 8u64
+
+pub const EV_HIT: u32 = 1u32
+pub const BTN_FIRE: u32 = 1u32
+
+pub struct Engine {
+    clock: Clock,
+    rng: Rng,
+    world: World,
+    grid: Grid,
+    player: u32,
+    kills: u32,
+    ev_count: u32,
+    ev_dropped: u32,
+}
+
+pub fn Engine.new(hz: f64, max_substeps: u32, seed: u32, half: f32, cell: f32, cap: u32) -> Engine {
+    let world = World.new(cap)
+    let player = world.spawn(0.0f32, 0.0f32, 0.0f32, 0u32, 0u32)
+    Engine {
+        clock: Clock.new(hz, max_substeps),
+        rng: Rng { state: seed },
+        world: move world,
+        grid: Grid.new(half, cell, cap),
+        player: player,
+        kills: 0u32,
+        ev_count: 0u32,
+        ev_dropped: 0u32,
+    }
+}
+
+pub fn Engine.spawn_drifters(mut e: Engine, n: u32) {
+    let size: f64 = e.grid.half.to_f64() * 2.0f64
+    for k in 0u32..n {
+        let x = (e.rng.next_unit() * size).to_f32() - e.grid.half
+        let z = (e.rng.next_unit() * size).to_f32() - e.grid.half
+        let vx = (e.rng.next_unit() * 8.0f64 - 4.0f64).to_f32()
+        let vz = (e.rng.next_unit() * 8.0f64 - 4.0f64).to_f32()
+        let s = e.world.spawn(x, 0.0f32, z, 1u32, 1u32)
+        if s == NONE { break }
+        let w = e.world.ents.view_of_mut()
+        w.vx[s.to_u64()] = vx
+        w.vz[s.to_u64()] = vz
+    }
+}
+
+/// Append one event row. A full buffer counts the drop instead of growing.
+fn Engine.emit(mut e: Engine, mut events: [f32], kind: u32, id: u32, x: f32, y: f32, z: f32) {
+    let at = e.ev_count.to_u64() * EVENT_STRIDE
+    if at + EVENT_STRIDE > events.len() {
+        e.ev_dropped = e.ev_dropped + 1u32
+        return
+    }
+    events[at] = kind.to_f32()
+    events[at + 1u64] = id.to_f32()
+    events[at + 2u64] = x
+    events[at + 3u64] = y
+    events[at + 4u64] = z
+    events[at + 5u64] = 0.0f32
+    events[at + 6u64] = 0.0f32
+    events[at + 7u64] = e.clock.tick.to_f32()
+    e.ev_count = e.ev_count + 1u32
+}
+
+/// Copy current to previous. Runs before every tick, so rows always hold the last two ticks.
+fn snapshot(mut w: World) {
+    let e = w.ents.view_of_mut()
+    for i in 0u64..e.x.len() {
+        e.prev_x[i] = e.x[i]
+        e.prev_y[i] = e.y[i]
+        e.prev_z[i] = e.z[i]
+        e.prev_yaw[i] = e.yaw[i]
+    }
+}
+
+fn drift(mut w: World, half: f32, dt: f32) {
+    let e = w.ents.view_of_mut()
+    for i in 0u64..e.x.len() {
+        if e.active[i] == 0u8 { continue }
+        let nx = e.x[i] + e.vx[i] * dt
+        let nz = e.z[i] + e.vz[i] * dt
+        if nx < -half || nx > half { e.vx[i] = -e.vx[i] }
+        if nz < -half || nz > half { e.vz[i] = -e.vz[i] }
+        e.x[i] = std.f32.clamp(nx, -half, half)
+        e.z[i] = std.f32.clamp(nz, -half, half)
+    }
+}
+
+/// One fixed tick. `pressed` holds taps and is non-zero only on the first tick that sees them.
+fn Engine.tick(mut e: Engine, input: [f32], pressed: u32, mut events: [f32]) {
+    let dt: f32 = e.clock.step.to_f32()
+    let half = e.grid.half
+    e.clock.tick = e.clock.tick + 1u32
+    snapshot(mut e.world)
+
+    let p = e.player.to_u64()
+    let w = e.world.ents.view_of_mut()
+    w.vx[p] = input[0] * 6.0f32
+    w.vz[p] = input[1] * 6.0f32
+    w.yaw[p] = input[2]
+    drift(mut e.world, half, dt)
+
+    let px = e.world.ents.x[p]
+    let pz = e.world.ents.z[p]
+    e.grid.rebuild(e.world)
+    if (pressed & BTN_FIRE) != 0u32 {
+        let hit = e.grid.nearest_enemy(e.world, px, pz, 40.0f32, 0u32)
+        if hit != NONE {
+            let h = hit.to_u64()
+            let id = e.world.id_of(hit)
+            let hx = e.world.ents.x[h]
+            let hy = e.world.ents.y[h]
+            let hz = e.world.ents.z[h]
+            e.world.despawn(hit)
+            e.kills = e.kills + 1u32
+            e.emit(mut events, EV_HIT, id, hx, hy, hz)
+        }
+    }
+}
+
+/// Sine and cosine for a yaw quaternion. Skipping trig for unrotated entities saved about 20% per tick.
+@inline
+fn half_turn(yaw: f32) -> (f32, f32) {
+    if yaw == 0.0f32 { (0.0f32, 1.0f32) } else { std.f32.sin_cos(yaw * 0.5f32) }
+}
+
+/// Pack live entities.Previous and current sit in the same row, so nothing needs matching by index.
+fn pack(w: World, mut out: [f32]) -> u32 {
+    let count: u32 = 0u32
+    for s in 0u32..w.cap {
+        let i = s.to_u64()
+        if w.ents.active[i] == 0u8 { continue }
+        let at = count.to_u64() * INST_STRIDE
+        if at + INST_STRIDE > out.len() { break }
+        let (sn, cs) = half_turn(w.ents.yaw[i])
+        let (psn, pcs) = half_turn(w.ents.prev_yaw[i])
+        out[at] = w.ents.x[i]
+        out[at + 1u64] = w.ents.y[i]
+        out[at + 2u64] = w.ents.z[i]
+        out[at + 3u64] = w.ents.scale[i]
+        out[at + 4u64] = 0.0f32
+        out[at + 5u64] = sn
+        out[at + 6u64] = 0.0f32
+        out[at + 7u64] = cs
+        out[at + 8u64] = w.ents.prev_x[i]
+        out[at + 9u64] = w.ents.prev_y[i]
+        out[at + 10u64] = w.ents.prev_z[i]
+        out[at + 11u64] = w.ents.scale[i]
+        out[at + 12u64] = 0.0f32
+        out[at + 13u64] = psn
+        out[at + 14u64] = 0.0f32
+        out[at + 15u64] = pcs
+        out[at + 16u64] = w.ents.mesh[i].to_f32()
+        out[at + 17u64] = w.ents.team[i].to_f32()
+        out[at + 18u64] = w.id_of(s).to_f32()
+        out[at + 19u64] = 0.0f32
+        count = count + 1u32
+    }
+    count
+}
+
+/// Run one render frame: 0..max_substeps ticks, then publish. Returns the ticks run.
+pub fn Engine.frame(mut e: Engine, frame_dt: f64, input: [f32], mut inst: [f32], mut events: [f32], mut stats: [u32]) -> u32 {
+    let steps = e.clock.advance(frame_dt)
+    // Always reset: a frame with no tick must publish no events, or sounds repeat.
+    e.ev_count = 0u32
+    for k in 0u32..steps {
+        let pressed: u32 = if k == 0u32 { input[5].to_u32() } else { 0u32 }
+        e.tick(input, pressed, mut events)
+    }
+    if steps > 0u32 {
+        stats[1] = pack(e.world, mut inst)
+    }
+    stats[0] = steps
+    stats[2] = e.ev_count
+    stats[3] = std.f32.to_bits(e.clock.alpha())
+    stats[4] = e.clock.tick
+    stats[5] = e.kills
+    stats[6] = e.ev_dropped
+    stats[7] = e.world.live
+    steps
+}

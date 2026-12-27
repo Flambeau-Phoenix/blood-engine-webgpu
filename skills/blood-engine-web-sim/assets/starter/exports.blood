@@ -1,0 +1,27 @@
+namespace engine_blood
+
+// JS owns the handle and every I/O buffer. No globals and no raw pointers cross this file.
+
+@export("engine_new")
+pub fn engine_new(hz: f64, max_substeps: u32, seed: u32, half: f32, cell: f32, cap: u32) -> u64 {
+    std.hot.box_new<Engine>(Engine.new(hz, max_substeps, seed, half, cell, cap))
+}
+
+@export("engine_spawn_drifters")
+pub fn engine_spawn_drifters(h: u64, n: u32) {
+    std.hot.with_box_mut<Engine, ()>(h) { mut e => e.spawn_drifters(n) }
+}
+
+@export("engine_frame")
+pub fn engine_frame(h: u64, frame_dt: f64, input: [f32], mut inst: [f32], mut events: [f32], mut stats: [u32]) -> u32 {
+    // Not `with_box_mut`: its closure may not write to these borrowed slices (`block_expand`).
+    let e = std.hot.box_take<Engine>(h)
+    let steps = e.frame(frame_dt, input, mut inst, mut events, mut stats)
+    std.hot.box_put<Engine>(h, move e)
+    steps
+}
+
+@export("engine_free")
+pub fn engine_free(h: u64) {
+    std.hot.box_drop<Engine>(h)
+}

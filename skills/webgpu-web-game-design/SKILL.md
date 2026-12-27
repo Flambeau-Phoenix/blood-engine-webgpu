@@ -11,16 +11,18 @@ Build browser games on Three.js `WebGPURenderer` (`three/webgpu`) that hold the 
 
 - Alias only the bare specifier in the bundler config so `three/tsl` and `three/addons` still resolve: `resolve: { alias: [{ find: /^three$/, replacement: "three/webgpu" }] }` (Vite).
 - Create one `WebGPURenderer` and `await renderer.init()` before building the scene graph. It falls back to WebGL2 automatically when WebGPU is unavailable.
-- Support `?webgl` in the URL to force the WebGL2 path and test both backends.
-- Keep simulation decoupled from rendering. The renderer reads state, interpolated transforms, and flat typed-array buffers, and writes an input frame each tick. Never read DOM or camera state inside simulation.
-- Drive the loop with `renderer.setAnimationLoop`. Render at the display's refresh rate, targeting 165 Hz on a 165 Hz monitor, and never cap rendering at 60 Hz. Run simulation on a fixed 60 Hz accumulator decoupled from render rate; render frames interpolate between simulation ticks.
+- Support `?webgl` in the URL to force the WebGL2 path and test both backends: `new WebGPURenderer({ forceWebGL: new URLSearchParams(location.search).has("webgl") })`. The URL flag does nothing unless you pass `forceWebGL`.
+- Keep simulation decoupled from rendering. The renderer reads state, interpolated transforms, and flat typed-array buffers, and passes in an input frame. Never read DOM or camera state inside simulation.
+- Drive the loop with `renderer.setAnimationLoop`. Render at the display's refresh rate, targeting 165 Hz on a 165 Hz monitor, and never cap rendering at 60 Hz. Run simulation on a fixed-step accumulator decoupled from render rate; render frames interpolate between simulation ticks. Use 60 Hz for a new game; for an existing game keep its own tick rate.
+- **Expect render frames with no tick.** At 165 Hz over a 60 Hz simulation, most frames run none. Play one-shot sounds and effects only for events published this frame, and hold a key or button tap until a tick has consumed it.
 
 ## 2. Frame Pacing and Zero-Hitch Startup
 
-- **High-refresh pacing:** budget for 165 Hz (about 6.06 ms per frame), not 60 Hz (16.6 ms). Avoid frame-rate caps, `setTimeout(16)` loops, or skipping renders to match the 60 Hz tick. Let the display refresh drive `setAnimationLoop` and keep per-frame render work well under 6 ms. Test on a high-refresh display or Chromium with display refresh overridden when available.
+- **High-refresh pacing:** budget for 165 Hz (about 6.06 ms per frame), not 60 Hz (16.6 ms). Avoid frame-rate caps, `setTimeout(16)` loops, or skipping renders to match the simulation tick. Let the display refresh drive `setAnimationLoop` and keep per-frame render work well under 6 ms. Test on a high-refresh display or Chromium with display refresh overridden when available.
 - **Pre-compile before frame 1:** call `renderer.compileAsync(scene, camera)` (or compile every material variant) during the loading screen so the first camera sweep does not stall on shader compilation.
 - **Warm every material variant:** spawn, show for zero frames, or precompile each shader used by FX, decals, terrain, and UI overlays.
-- **Interpolate:** keep `prev` and `curr` transforms per simulated entity; render at `lerp(prev, curr, accumulator / dt)`. Snap when teleporting or respawning.
+- **Interpolate:** keep `prev` and `curr` transforms per simulated entity; render at `lerp(prev, curr, accumulator / dt)`, and `slerp` rotations. Take both transforms from the same row or match them by entity id, never by row number, because rows shift when an entity dies. Snap when teleporting or respawning.
+- **Camera look at render rate:** apply mouse look directly in the host each render frame. Interpolate only the followed position. Look that waits for a 60 Hz tick feels laggy at 165 Hz.
 - **Dirty updates only:** when terrain deforms (craters, digs), update only the changed chunks flagged by the simulation. Never rebuild the whole terrain mesh.
 - **Cap dirty uploads:** rebuild at most 4 terrain chunks per frame from the dirty list and carry the remainder to the next frame. When a chunk changes, recompute normals along its neighbor edges too, so lighting and geometry stay seamless across chunk borders.
 - **Upload once:** copy flat buffers into `InstancedMesh` / `InstancedBufferAttribute` arrays with `needsUpdate = true` only when counts or values change. Reuse arrays; do not allocate per frame.
@@ -29,8 +31,8 @@ Build browser games on Three.js `WebGPURenderer` (`three/webgpu`) that hold the 
 
 ## 3. WebGPU Performance Patterns by Genre
 
-- **Instanced batching:** one `InstancedMesh` per `mesh_id`. Read `instance_buf` (10 x f32 per instance: position, scale, quaternion, mesh id, team color) directly into instance matrices and color attributes. Keep the max (16384) documented and preallocated.
-- **Pooled FX:** read `tracer_buf` (8 x f32: start, end, alpha, fx type) into a single line/quad batch per frame. Clear the active count each frame; never allocate.
+- **Instanced batching:** one `InstancedMesh` per `mesh_id`. With `blood-engine-web-sim`, each `inst` row is 20 x f32 (current and previous position, scale, and rotation, then mesh id, team, entity id). A row is not a matrix: each render frame, blend previous and current by `alpha`, compose a matrix with reused scratch objects, and write it to the batch for that `mesh_id`, then set `count`. For very large counts, upload the rows once per tick as a storage buffer and blend in a TSL vertex node. Preallocate the documented maximum.
+- **Pooled FX:** start pooled effects from the simulation's `events` rows, reading only the first `event_count` rows of this frame. The pool then animates them at render rate in a single line/quad batch; never allocate.
 - **Dense particles / bullet heavens:** use WebGPU compute via TSL for thousands of independent particles. Keep readback to the CPU zero or rare (scores, events), and cap counts on the WebGL2 fallback. Minimal pattern:
 
 ```js
@@ -38,11 +40,14 @@ import { Fn, instancedArray, instanceIndex, uniform, vec3 } from "three/tsl";
 
 const count = 100000;
 const positions = instancedArray(count, "vec3");
+const velocities = instancedArray(count, "vec3");
 const dt = uniform(0);
 const accel = vec3(0, -9.81, 0);
 
 const update = Fn(() => {
-  positions.element(instanceIndex).addAssign(accel.mul(dt));
+  const v = velocities.element(instanceIndex);
+  v.addAssign(accel.mul(dt)); // gravity changes velocity, velocity changes position
+  positions.element(instanceIndex).addAssign(v.mul(dt));
 })().compute(count);
 
 // per frame: dt.value = frameDt; renderer.compute(update);
@@ -57,6 +62,7 @@ const update = Fn(() => {
 | First-person shooter | 150 to 300 | Opaque level chunks, instanced props, one transparent FX batch |
 | 3D survival / crafting | 100 to 250 | Instanced resources, chunked terrain, pooled build ghosts |
 | WebGL2 fallback | 100 or fewer | Drop particle count and post FX first |
+
 - **LOD:** pick mesh LOD by squared distance with hysteresis to avoid popping. Hide sub-pixel instances.
 - **Frustum culling:** derive the frustum from the live camera each frame (aspect, FOV, near, far updated on resize and zoom). Cull on the CPU over SoA arrays before filling instance buffers; do not enable per-instance culling that WebGPU cannot batch.
 - **Shadows and lights:** one shadow-casting directional or spot light unless the genre demands more. Tighten shadow camera bounds to the play area.

@@ -14,15 +14,16 @@ The conversion is done only when all of these hold:
 - One tick loop exists, and it runs in Blood. No duplicate simulation logic remains in JS/TS.
 - The browser renders through `three/webgpu` `WebGPURenderer`, with the `?webgl` fallback working.
 - The player sees the same game: same maps, camera, controls, HUD panels, audio cues, and timings.
-- Parity tests compare the original tick against the Blood tick for a scripted run and pass.
+- Parity tests compare the Blood tick against golden recordings of the original tick and pass.
 - `blood check`, `blood test`, WASM build validation, and headless browser smoke tests pass.
 - Frame pacing improves or holds at display refresh (165 Hz target, never capped at 60 Hz), with no shader hitch on the first camera sweep.
 
 ## Migration Principles
 
 - **Convert, do not redesign.** If a change would alter what the player sees, feels, or does, put it back and fix the port instead.
-- **Migrate one subsystem per commit.** Each commit must leave the game playable and parity tests green.
-- **Keep the original tick as an oracle.** Copy the pre-port tick function into `sandbox/reference/` (never imported by the build) and drive it in Node parity tests only. Delete the copy when parity is signed off.
+- **Migrate one subsystem per commit.** Each commit must leave the game playable and parity tests green. Mid-port, every piece of state has exactly one owner: once Blood owns a subsystem, the remaining JS reads its output and never writes it.
+- **Keep the original tick as an oracle.** Copy the pre-port tick function into `sandbox/reference/` (never imported by the build) and use it to record golden files: seed, scripted inputs, and per-tick state. Commit the recordings with the tests, because the reference copy is deleted at sign-off and the tests must still run.
+- **Check that the tick is the problem.** Profile the original first. If its tick is under about 1 ms, tell the user that Blood will not raise their frame rate much; the renderer is where the time goes.
 - **Optimize only after parity.** WebGPU batching, instancing, and compute are allowed only where output matches the original within the documented tolerance.
 - **Snapshot the baseline first.** Before editing, record build size, FPS on a scripted camera path, entity counts, and screenshots of every screen.
 
@@ -47,7 +48,8 @@ Save at the project root and keep it updated through the port:
 ```markdown
 # Parity Spec
 - Genre and camera: <genre>, <camera mode>, FOV <deg>, zoom <range>
-- Tick: <hz>, accumulator max substeps <n>, gravity <value>
+- Tick: <hz as measured in the source>, fixed | per-frame | variable dt, max substeps <n>, gravity <value>
+- Numbers: state in f64 (strict parity) | f32, RNG <algorithm and call order>
 - World: WORLD_HALF <n>, MAP_CLAMP <n>, units <m|px>, heightmap <extent/cell/chunks>
 - Entities: <type: max count> ...
 - Projectiles/FX: <type: max count> ...
@@ -74,10 +76,12 @@ This refactor defines the exact boundary the Blood module replaces.
 
 ## Step 4: Create the `engine_blood` Workspace
 
-1. Add the Blood layout: `package.blood`, `lib.blood`, `<game>.blood`, `<game>_tests.blood`, and the Tier-1 modules the game needs (`sim.blood` and `spatial.blood` always; `terrain.blood` only if the game has a heightfield or ground deformation) as described in `../blood-engine-web-sim/SKILL.md`.
-2. Set up the WSL Ubuntu 24.04 toolchain scripts (`build.sh speed`, `build.sh size`) using Blood 0.0.22, Clang 18.1.3, `wasm-ld` 18.1.3, and Binaryen 108 with explicit `wasm-opt` flags and a `WebAssembly.validate()` gate.
-3. Create `SimCore.new()` with all FFI buffers preallocated once via `Vec.filled`: `input_buf` (8 x f32), `instance_buf` (10 x f32, max 16384), `tracer_buf` (8 x f32, max 2048), `audio_buf` (4 x f32, max 64), `camera_buf` (26 x f32), `stats_buf` (12 x u32). Size each to the parity spec's max counts.
-4. Export the raw slice pointer through an internal `extern service SelfSlicePtr` resolved by `@export("engine_raw_slice_ptr")`, with the singleton boxed via `std.hot.box_new<Engine>(move eng)` and latched with `std.sync.latch_process_seed(handle)`.
+1. Copy `../blood-engine-web-sim/assets/starter/` into the game project and run `./build.sh speed` in WSL. It must pass untouched before you change anything.
+2. Set the tick rate, substep cap, world size, cell size, and capacity from `PARITY.md` in the `createEngine` options.
+3. For strict parity, change simulation columns in `spatial.blood` to f64 and convert to f32 only in `pack`.
+4. Replace the starter's `mulberry32` with the source game's RNG if it uses another one.
+5. Add modules (terrain, navigation, vehicles) only for features the source game has.
+6. Keep the buffer contract from `../blood-engine-web-sim/SKILL.md`: `input`, `inst`, `events`, `stats`, sized to the parity spec's maximums.
 
 ## Step 5: Port the Tick in Subsystem Order
 
@@ -85,27 +89,27 @@ Port and verify one row per commit. After each row, run the Node parity test for
 
 | Order | Source subsystem | Blood landing spot |
 | --- | --- | --- |
-| 1 | Input frame ingest and camera state | Tier-2 `step` writes from `input_buf`, camera export to `camera_buf` |
-| 2 | Player movement, look, camera math | Tier-2 rules plus `sim.blood` frustum helpers |
-| 3 | Map and walls (plus ladders and nav only if used) | Staging upload via `load_map` and `load_walls`; add `load_ladders`, `build_navigation`, and `nav_reachable` only when the game has ladders or pathfinding |
-| 4 | Terrain heightmap and deformation (optional) | `terrain.blood` (`height_at`, `raycast_segment`, `deform_crater`, dirty chunks); skip entirely for flat or arena maps |
-| 5 | Entity storage, queries, collision | `spatial.blood` SoA storage, sector AABB and grid broadphase |
-| 6 | Weapons, projectiles, hitboxes | Tier-2 rules writing `tracer_buf` and event ring |
-| 7 | AI and spawns (flow-field navigation only if used) | Tier-2 systems using validated nav when present; omit flow fields for games without pathfinding AI |
-| 8 | Scoring, timers, win/lose, RNG | Tier-2 state exported through `stats_buf` |
-| 9 | FX and audio event emission | Tier-2 event ring (`EV_EFFECT`, `EV_AWARD`, `EV_SAY`, `EV_FEED`) drained into `tracer_buf` and `audio_buf` |
+| 1 | Input frame | `Engine.tick` reads `input`; the host latches taps (`host.mjs`) |
+| 2 | Player movement | `Engine.tick`; mouse look and the camera stay in the host at render rate, with yaw and pitch passed in |
+| 3 | Map and walls (plus ladders and nav only if used) | New exports that upload static data once at boot, before views are created; add ladders and a navigation reachability test only when the game has them |
+| 4 | Terrain heightmap and deformation (optional) | A new `terrain.blood` with height lookup, swept raycasts, craters, and a dirty-chunk list; skip entirely for flat or arena maps |
+| 5 | Entity storage, queries, collision | `spatial.blood` slots and grid |
+| 6 | Weapons, projectiles, hitboxes | `game.blood` rules; shots and hits go out as `events` rows |
+| 7 | AI and spawns (flow-field navigation only if used) | `game.blood`; omit flow fields for games without pathfinding AI |
+| 8 | Scoring, timers, win/lose, RNG | Engine state exported through `stats` |
+| 9 | FX and audio event emission | `Engine.emit` with one event kind per cue |
 
 Rules while porting:
 
-- Use explicit literal suffixes, typed array repeats, heap `Vec.filled` for large buffers, tight scopes for `let vw = soa.view_of_mut()`, and `match move r` for linear `Option` values.
-- Keep runtime steps under `provide { SimClockPolicy.Fixed60 }` and test steps under `provide { SimClockPolicy.DeterministicTest }`.
-- Do not reallocate exported buffers. Reset transient state via `terrain.restore_base()`, `clear_fx()`, recorder reset, and arena clears.
+- Follow the compiler rules in section 5 of `../blood-engine-web-sim/SKILL.md`.
+- Do not allocate after boot. Reset by clearing state in place, or free the engine and create a new one with new views.
+- Keep the source game's update order inside a tick. Moving collision before movement changes results.
 - Mirror Blood outputs into the existing client state shape so the HUD and renderer code paths stay unchanged.
 
 ## Step 6: Wire the WASM Module into the Game
 
-1. Load the built WASM once at boot and assert zero host imports with `WebAssembly.Module.imports(mod).length === 0`. Create typed-array views over the exported buffer pointers once and cache `memory.buffer`. Guard every view use with a detached-view check (`memory.buffer !== cachedBuffer` throws), and preallocate enough initial WASM memory pages that memory never grows at runtime. Wrap the views; never slice or copy them per frame.
-2. Each render frame at display refresh (165 Hz target): write the input frame into `input_buf`, advance the fixed 60 Hz accumulator, then read `instance_buf`, `tracer_buf`, `audio_buf`, `camera_buf`, and `stats_buf`. Never tie simulation steps to render frames or cap rendering at 60 Hz.
+1. Load the engine once at boot through `host.mjs`. It allocates everything first and creates views last, because growing WASM memory detaches views. Read the views directly; never slice or copy them per frame.
+2. Each render frame: call `engine.frame(dt)`, then play the first `stats[2]` rows of `events`, then draw `inst` blended by `engine.alpha`. Many frames run no tick; they publish no events, and `inst` still holds the last tick.
 3. Delete the JS tick implementation from the build path. The original stays only in `sandbox/reference/` for parity tests.
 4. Keep all UI, menus, audio playback, and persistence in JS. They consume exported state and events.
 
@@ -114,25 +118,24 @@ Rules while porting:
 Apply `../webgpu-web-game-design/SKILL.md` without changing the look:
 
 1. Alias only the bare specifier with `{ find: /^three$/, replacement: "three/webgpu" }` in Vite so `three/tsl` and `three/addons` still resolve. Confirm only one Three.js copy exists in the bundle.
-2. Replace `WebGLRenderer` construction with `WebGPURenderer`, `await renderer.init()`, and keep the `?webgl` fallback path.
+2. Replace `WebGLRenderer` construction with `WebGPURenderer`, `await renderer.init()`, and keep the `?webgl` fallback path by passing `forceWebGL`. Custom GLSL (`ShaderMaterial`, `onBeforeCompile`) does not run on `WebGPURenderer`: list every use in the audit and rewrite it in TSL to match the baseline screenshots.
 3. Pre-compile all materials with `renderer.compileAsync(scene, camera)` during the loading screen. Include FX, decal, terrain, and overlay materials.
-4. Convert repeated meshes to `InstancedMesh` batches fed from `instance_buf`, one batch per `mesh_id`. Preserve original materials, scales, rotations, and colors.
-5. Feed pooled tracers and particles from `tracer_buf`; keep original visuals, just pool them.
+4. Convert repeated meshes to `InstancedMesh` batches fed from `inst`, one batch per `mesh_id`. Preserve original materials, scales, rotations, and colors.
+5. Start pooled tracers and particles from `events`; keep original visuals, just pool them.
 6. For dense particle or bullet-heaven workloads, move updates to WebGPU compute via TSL and cap counts on the WebGL2 fallback so output matches the original.
 7. Update terrain only for dirty chunks from Blood, at most 4 chunks per frame, and recompute neighbor-edge normals so chunk seams do not appear. Keep LOD and culling thresholds identical to the original unless the change is visually neutral.
-8. Interpolate transforms between 60 Hz simulation substeps using `prev` and `curr` on every render frame at display refresh (165 Hz or higher); snap on respawn or teleport.
-9. Keep camera aspect, FOV, near, far, and frustum matrices in sync every frame from `camera_buf` and resize events.
+8. Interpolate on every render frame using the previous and current transforms stored in the same `inst` row. Never pair rows by index across ticks. Set previous equal to current on respawn or teleport.
+9. Keep the camera in the host: apply look input every render frame, follow the interpolated player, and update aspect, FOV, near, far, and frustum on resize and zoom.
 10. Leave HUD markup, CSS, tooltips, minimap, and audio wiring untouched. Only re-point them at the exported state.
 
 ## Step 8: Parity Verification
 
-Create a Node script (for example `parity.mjs`) that runs the reference tick and the WASM tick with the same seeded PRNG and scripted inputs for 600 ticks (and again for 1,000+ ticks for the determinism checksum) and asserts:
+Create a Node script (for example `parity.mjs`) that replays the golden recordings through the WASM engine. Compare in two ways:
 
-- Entity counts and positions within a small documented tolerance.
-- Projectile hits, damage, ammo, reload, kills, scores, and timer values exactly.
-- Terrain heights and deformed crater results.
-- `nav_reachable` for every spawn and objective.
-- `stats_buf` and recorded replay readback.
+1. **Per tick (strict):** load the recorded state for tick N, run one tick, and compare with the recorded tick N+1. This needs a test-only state-loading export. RNG output, counters, ammo, timers, hits, and damage match exactly; positions match within a documented tolerance.
+2. **Full run:** play 600 ticks from the same seed. With f64 state and matching math, expect the same kills and scores. If `sin`, `cos`, or `pow` differ from the browser in the last digits, runs can split after a while: record the first tick that differs, prove it is rounding with the per-tick test, and never just widen the tolerance.
+
+Also assert terrain heights and craters, and that every spawn and objective is reachable, when the game has them. Run `verify.mjs` as well: it covers determinism over 1,200 ticks, matching results at 60 Hz and 165 Hz rendering, and repeated events.
 
 Then run headless browser checks:
 
@@ -146,7 +149,8 @@ Finish with a manual playtest checklist covering controls, camera, HUD, audio to
 
 ## Step 9: Cleanup and Handoff
 
-- Remove the reference tick copy from `sandbox/reference/` after sign-off.
+- Remove the reference tick copy from `sandbox/reference/` after sign-off, then rerun the parity tests from the golden recordings alone to prove they no longer need it.
+- Now tune speed, following `../blood-engine-web-sim/references/optimization.md`.
 - Remove dead JS simulation code, unused deps, and the old renderer import.
 - Commit parity tests, `PARITY.md`, and both build scripts (`speed` and `size`).
 - Report what changed, measured FPS and build size before and after, and what stayed byte-for-byte in the player experience.
@@ -156,8 +160,9 @@ Finish with a manual playtest checklist covering controls, camera, HUD, audio to
 Stop and fix the approach instead of proceeding if any of these appear:
 
 - A map, camera, entity cap, or HUD panel needs to shrink to fit Blood or WebGPU.
-- Simulation logic exists in both JS and Blood.
-- FFI buffers get reallocated, pushed, or resized after init.
+- The same subsystem is simulated in both JS and Blood.
+- WASM memory grows or a buffer is reallocated after boot.
+- A sound or effect plays more often at a higher refresh rate.
 - Parity test tolerance is widened to hide a behavior change.
 - The WebGL2 fallback is broken, untested, or drops core features.
 - A test run needs a headed browser, live Pointer Lock, or GUI automation to pass.

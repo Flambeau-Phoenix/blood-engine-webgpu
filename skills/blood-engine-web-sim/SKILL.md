@@ -1,91 +1,116 @@
 ---
 name: blood-engine-web-sim
-description: Build or port any web game's CPU simulation layer into Blood 0.0.22 (engine_blood) WASM without redesigning the game. Use for .blood modules, zero-copy FFI buffers, terrain/spatial cores, deterministic tests, or Blood toolchain quirks.
+description: Build or port any web game's CPU simulation into Blood 0.0.22 (engine_blood) WASM without redesigning the game. Use for .blood modules, WASM buffers and memory, spatial cores, deterministic tests, Blood performance tuning, or toolchain quirks.
 ---
 
 # Blood Engine Web Sim
 
-Move a web game's CPU simulation into Blood/WASM (`engine_blood`, Blood 0.0.22) while keeping the game identical in genre, scale, camera, controls, visuals, and UI. Blood runs the headless simulation; the browser renderer stays untouched. Pair with `webgpu-web-game-design` for rendering.
+Move a web game's CPU simulation into Blood/WASM (`engine_blood`, Blood 0.0.22) while keeping genre, scale, camera, controls, visuals, and UI identical. Blood runs the headless simulation; the browser keeps rendering. Pair with `../webgpu-web-game-design/SKILL.md` for rendering.
+
+**Start from `assets/starter/`.** Copy it into the game project instead of writing the core from scratch. It compiles, passes its tests, and already follows every rule in sections 2 to 4:
+
+| File | Contents |
+| --- | --- |
+| `sim.blood` | Fixed-step clock with any tick rate, JS-compatible `mulberry32` RNG |
+| `spatial.blood` | SoA entity slots with stable ids, uniform grid, nearest-enemy query |
+| `game.blood` | Frame, event and packing code, plus placeholder rules to replace |
+| `exports.blood` | The four WASM exports |
+| `engine_tests.blood` | Tests, a no-allocation check, and `bench_frame` |
+| `host.mjs` | JS loader: memory, views, input latch |
+| `verify.mjs`, `build.sh` | Headless gate and `speed` / `size` builds |
+
+For speed work, read `references/optimization.md`.
 
 ## 1. Parity Spec Before Code
 
 Write `PARITY.md` in the project root before editing any file. Record:
 
-- **Genre and camera:** exact genre, camera mode (first-person, third-person, orbit, side-scroll) and zoom/FOV numbers.
-- **World bounds and units:** `WORLD_HALF`, `MAP_CLAMP`, heightmap extent, cell size, meters vs pixels, gravity, tick rate.
-- **Entities:** every entity, enemy, projectile, pickup, vehicle, and building type with spawn counts and caps.
-- **Controls:** keys, mouse buttons, pointer lock, touch, gamepad, input mapping.
-- **HUD and UI:** every panel, bar, counter, minimap, inventory slot, menu, and audio cue.
+- **Genre and camera:** exact genre, camera mode, zoom and FOV numbers.
+- **World:** bounds, units (meters or pixels), gravity, **tick rate and how the source steps time** (fixed, per frame, or variable `dt`).
+- **Entities:** every entity, projectile, pickup, vehicle, and building type with spawn counts and caps.
+- **Controls, HUD, audio:** every input, panel, counter, menu, and cue.
 
 Then obey these rules:
 
 - Replace **only the tick loop**. Keep geometry, materials, animations, shaders, and UI in the host layer.
-- Never shrink or clamp maps to make simulation cheaper.
-- Never switch genre or camera (no turning a shooter into an RTS or a top-down grid).
-- Never drop meshes, shaders, HUD panels, or audio because Blood cannot render them.
-- Once logic moves to Blood, delete the JS/TS duplicate. Never run two sources of truth.
-- Mirror Blood outputs back into the client's existing state shape so renderer and UI keep working.
+- Never shrink maps, switch genre or camera, or drop meshes, HUD panels, or audio to make the port easier.
+- Once a subsystem moves to Blood, delete its JS duplicate. Never run two sources of truth.
+- Mirror Blood outputs into the client's existing state shape so the renderer and UI keep working.
 
-## 2. Two-Tier `engine_blood` Architecture
+## 2. Time, Input, and Events
 
-Declare `namespace engine_blood;` at the top of every core and game file.
+The display usually runs faster than the simulation, so **many render frames run zero ticks**. Every rule here follows from that.
 
-### Tier 1: Reusable core
+- **Tick rate comes from `PARITY.md`.** Pass the source game's rate and substep cap to `engine_new`. Use 60 Hz only when the source uses 60 Hz, or for a new game. If the source steps with variable `dt`, pick a fixed rate, record it, and compare the feel with the original.
+- **Publish events once.** Reset the event count at the start of every frame, even when no tick runs. Otherwise a 165 Hz display replays each 60 Hz sound two or three times.
+- **Keep events from every substep.** When one frame runs several ticks, append them all. Count drops when the buffer is full; never grow it.
+- **Latch taps.** The host ORs new presses into `pressed` and clears it only after a frame that ran at least one tick. Blood applies `pressed` on the first substep only. Held buttons go in a separate field.
+- **Camera look runs at render rate** in the host, so aiming stays smooth. Pass yaw and pitch in as input; do not wait for the tick to turn the camera.
 
-- **`sim.blood`**: fixed 60 Hz accumulator driven by the `SimClockPolicy` algebraic capability. Runtime uses `provide { SimClockPolicy.Fixed60 }` (max 4 substeps); tests use `provide { SimClockPolicy.DeterministicTest }` (max 1 substep). The 60 Hz tick is the simulation rate only: the renderer runs at display refresh (165 Hz or higher) and interpolates between ticks. Also owns camera matrix math (`mat4_perspective_wgpu`, `frustum_from_vp_wgpu`), distance LOD selection, FX/audio rings, and the input replay recorder.
-- **`spatial.blood`**: entity storage with `@derive(Copy, std.SoA)` and `MAX_ENTITIES = 12288`; two-level sector AABB (`SectorId` arena) plus uniform grid broadphase (64x64 cells, 32 m cells); `linear struct` teardown receipts (`CollapseReceipt`) for guaranteed teardown.
-- **`terrain.blood` (optional)**: include only if the game actually uses a heightfield, ground deformation, or terrain raycasts. It is not required for flat maps, platformers, bullet heavens, or arena games. When used, it provides a chunked heightmap covering 2048 m x 2048 m (`[-1024, +1024]`) at 2 m cells (`1025 x 1025`, 32x32 = 1024 chunks of 64 m), bilinear sampling, central-difference normals, swept `raycast_segment` (no tunneling), runtime `deform_crater`, and a dirty-chunk list.
+## 3. Memory and Buffer Contract
 
-### Tier 2: Game module
+JS owns the engine handle and all I/O buffers. Boot in exactly this order:
 
-Split into `package.blood` (FFI symbols and exports), `lib.blood` (shared helpers), `<game>.blood` (rules, AI, weapons, vehicles, hitboxes, projectiles, optional navigation, event ring with `EV_EFFECT`, `EV_AWARD`, `EV_SAY`, `EV_FEED`), and `<game>_tests.blood`. Include BFS flow-field navigation only if the source game has pathfinding AI; a bullet heaven, arena shooter, or platformer can omit it entirely.
+1. Instantiate and assert `WebAssembly.Module.imports(mod).length === 0`.
+2. Call `__wasm_call_ctors()` once, if exported.
+3. Call `engine_new(...)`. It allocates every internal `Vec` at full capacity and returns a handle (`BigInt`).
+4. Allocate the I/O buffers with `blood_alloc(bytes, 16) >>> 0`. A result of 0 means out of memory.
+5. **Only then** create the typed-array views.
 
-Keep `package.blood` symbols aligned with exports: `init`, `configure`, `new_match`, `step`, `height_at`, `load_*`, `build_*`, `set_*`, `get_*`, `clear_*`, `engine_*`, `nav_*`.
+A fresh module has only about 1 MB of memory, and allocating past that grows it and detaches every existing view. Blood refuses `--initial-memory` in `ld_flags`, so allocating before creating views is the way to size memory. After boot nothing may allocate: check `memory.buffer` every frame and throw if it changed.
 
-Upload static world data once from the host world module through a staging buffer: `load_map`, `load_walls`, and only the optional loaders the game uses (`load_ladders` for laddered maps). If the game has navigation, run `build_navigation` and validate with `nav_reachable`; otherwise skip both. The goal is one shared world between renderer and physics, nothing more.
-
-## 3. Zero-Copy FFI Buffer Contract
-
-Allocate every exported `Vec` once inside `SimCore.new()` with `Vec.filled(...)`. Never `push`, resize, or reallocate afterwards: WASM linear-memory growth invalidates JS typed-array views. Export stable pointers and wrap them as `Float32Array` / `Uint32Array` views once.
-
-Also preallocate enough initial WASM linear-memory pages to hold every fixed buffer plus headroom, so the module never grows memory at runtime and no view is detached. On boot assert zero host imports with `WebAssembly.Module.imports(mod).length === 0`. Cache `const cachedBuffer = memory.buffer` when creating views and guard each use with `if (memory.buffer !== cachedBuffer) throw new Error("detached WASM view")` in dev and test builds; fail loudly instead of reading stale typed arrays.
-
-| Buffer | Layout | Max |
+| Buffer | Row | Notes |
 | --- | --- | --- |
-| `input_buf` | 8 x f32: `move_x, move_z, look_yaw, look_pitch, fire_primary, fire_secondary, toggle_vehicle, buttons` (bitmask bits 0..23) | 1 |
-| `instance_buf` | 10 x f32: `pos_x, pos_y, pos_z, scale, rot_x, rot_y, rot_z, rot_w, mesh_id, team_color` | 16384 |
-| `tracer_buf` | 8 x f32: `sx, sy, sz, ex, ey, ez, alpha, fx_type` | 2048 |
-| `audio_buf` | 4 x f32: `sound_id, x, y, z` | 64 per frame |
-| `camera_buf` | 26 x f32: `camPos[3], yaw, pitch, targetPos[3], speed, camMode, vp[16]` | 1 |
-| `stats_buf` | 12 x u32 | 1 |
+| `input` | 8 x f32: `move_x, move_z, yaw, pitch, held, pressed, 0, 0` | Button masks use bits 0..23 only |
+| `inst` | 20 x f32: `pos[3], scale`, `rot[4]`, `prev_pos[3], prev_scale`, `prev_rot[4]`, `mesh_id, team, entity_id, 0` | Valid until the next tick; five vec4s, ready for GPU use |
+| `events` | 8 x f32: `kind, entity_id, x, y, z, a, b, tick` | Valid for one frame |
+| `stats` | 8 x u32: `steps, inst_count, event_count, alpha (f32 bits), tick, kills, dropped, live` | Written every frame |
 
-Reset transient state without reallocating: `terrain.restore_base()`, `clear_fx()`, reset the recorder, clear spatial arenas.
+- **Previous and current transforms share a row.** Never interpolate by matching row numbers between ticks: rows shift when an entity dies. On spawn or teleport, set previous equal to current.
+- Use `entity_id` (slot plus generation) for anything the host tracks per entity, such as name tags or attached sounds.
+- Widen a row or add a buffer when a game needs it, for example tracers with start and end points. Give each new buffer a count that follows the same reset rules.
 
-## 4. Blood 0.0.22 Compiler and WASM Rules
+## 4. Precision and Parity
 
-- **Toolchain:** run Blood 0.0.22 (`~/.blood/bin/blood`), Clang 18.1.3, `wasm-ld` 18.1.3, and Binaryen 108 `wasm-opt` inside WSL Ubuntu 24.04. Trust `blood guide` and `blood map --sig` from the installed compiler over newer upstream docs.
-- **Contracts:** no `std.f32.abs` (`@intrinsic("f32_abs")`) in `requires` / `ensures`. Use pure arithmetic inequalities, e.g. `ensures { r => r.len_sq() >= 0.998f32 && r.len_sq() <= 1.002f32 }`.
-- **Singleton and raw pointers:** box the engine once with `std.hot.box_new<Engine>(move eng)` and latch it with `std.sync.latch_process_seed(handle)` (keep bit 0 set to `1`). Expose buffer addresses through an internal `extern service SelfSlicePtr` resolved by `@export("engine_raw_slice_ptr")` in the same package. Target 0 WASM host imports.
-- **SoA borrowing:** bind `let vw = soa.view_of_mut()` in tight local scopes. A live view borrows the parent (`live_view` on `.len()` or other mut helpers); writing through a call result (`soa.view_of_mut().active[i] = 0u8`) triggers `invalid_place`.
-- **Linear types:** consume `Option<LinearType>` with `match move r { .Some(tok) => tok.consume(), .None => ... }`. Never test `if r is .None` (`linear_not_consumed`).
-- **Literals and arrays:** suffix every numeric literal (`0.0f32`, `1u32`, `0u64`, `0u8`). Use typed repeats (`[0.0f32; N]`, never `[0.0; N]`). Put large buffers on the heap with `Vec.filled` instead of stack arrays to avoid native test stack overflows.
-- **Linking:** Blood 0.0.22 emits linear memory automatically for `--target wasm32-unknown-unknown --emit cdylib`. Never add `--export-memory` to `Ffi.common.ld_flags`; it breaks native `blood test`.
-- **Binaryen 108:** never pass `--all-features` (produces invalid modules on LLVM 18 output). Pass explicit flags: `--enable-simd --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-multivalue`. Gate build output on `WebAssembly.validate()`.
+JS numbers are f64. f32 state drifts from the original, and one different hit changes everything after it.
 
-## 5. Build and Test
+- Use **f64 for simulation state** when the port must match the original, and convert to f32 only while packing. The starter stores f32, which suits new games; change its columns for strict ports.
+- RNG, integer counters, timers in ticks, ammo, and inventory must match **exactly**. Port the source's own RNG and keep its call order.
+- `sin`, `cos`, `atan2`, `exp`, and `pow` may differ from the browser in the last digits. Allow a small tolerance.
+- Compare **one tick at a time from the same starting state**, rather than only at the end of a long run. This finds the real bug instead of accumulated drift.
 
-- Provide `./build.sh speed` (optimized) and `./build.sh size` (`-Oz`) running `blood check`, `blood test`, and WASM build validation in sequence.
-- Write `*_tests.blood` cases as `test "<module>: <behavior>" { ... }` with `provide { SimClockPolicy.DeterministicTest }`. Cover world bounds (`WORLD_HALF`, `MAP_CLAMP`), spawn coordinates, terrain height accuracy, swept raycasts, wall collision, `nav_reachable`, projectile hits, ammo/reload, and replay readback.
-- Write a Node benchmark (`<game>-sim.mjs`) that loads the WASM directly, steps fixed ticks, and asserts parity numbers (entity counts, positions, kills, scores) against the original game. Assert `WebAssembly.Module.imports(mod).length === 0`, and check `memory.buffer` is still the cached buffer after the run.
-- Prove determinism with a seeded PRNG owned by simulation state: run 1,000+ ticks twice from the same seed and scripted inputs, fold a running state checksum over `stats_buf` and entity positions each tick, and assert both runs match exactly.
-- Gate performance in the same benchmark: measure average throughput (ticks per second) and p99 tick time against a documented budget, and fail the run when either regresses.
-- Stay headless: Node scripts and `headless: true` browsers only. Never run headed browsers, pyautogui, Win32 `SendInput`, or any GUI automation, and never trigger live Pointer Lock from tests.
+## 5. Blood 0.0.22 Compiler and WASM Rules
+
+- **Toolchain:** Blood 0.0.22 (`~/.blood/bin/blood`), Clang and `wasm-ld` 18.1.3, Binaryen 108, in WSL Ubuntu 24.04. Trust `blood guide <topic>` and `blood show NAME --sig` over online docs. `show` only works inside a package.
+- **Syntax:** `let` is already mutable and `let mut` is refused. Parameters need `mut` or `move` in the signature and again at the call. Suffix numeric literals (`0.0f32`, `1u32`).
+- **Exports:** list them in `ffi.symbols`. Slices cross as `(ptr, len)` with `len` in elements. Exports cannot use `fails`.
+- **Engine handle:** create with `std.hot.box_new<Engine>(...)`. In `engine_frame`, use `box_take`, run, then `box_put`; the `with_box_mut` closure cannot write to borrowed slices (`block_expand`). Do not store the handle with `std.sync.latch_process_seed`: that is the runtime's shared random seed, and it changes the value to `x | 1`.
+- **SoA views:** bind `let e = w.ents.view_of_mut()` in a tight scope. A live view blocks other use of its parent (`live_view`), and two of its columns cannot both be `mut` arguments of one call (`aliased_call_arguments`).
+- **Contracts:** no `std.f32.abs` in `requires` / `ensures`. Use plain comparisons.
+- **Linear values:** consume `Option<LinearType>` with `match move r { ... }`; `if r is .None` leaves it unconsumed.
+- **Linking:** never add `--export-memory` to `ld_flags`. WASM exports memory anyway, and the flag breaks native `blood test`.
+- **Binaryen 108:** pass the explicit feature flags in `build.sh`, not `--all-features`, which can emit features that browsers reject. Gate every build on `WebAssembly.validate()`.
+
+## 6. Extending the Starter
+
+- **Terrain, vehicles, ladders, navigation:** not included. Add a module only if the source game has the feature. Terrain needs swept raycasts (no tunneling) and a dirty-chunk list; navigation needs a reachability test for every spawn and objective.
+- **Static world data:** upload once at boot through a staging buffer, before creating the views.
+- **Reset:** clear state in place or free the engine and create a new one. After creating a new one, rebuild the views.
+- Size capacity from `PARITY.md` maximums. The starter supports up to 65,536 slots.
+
+## 7. Build and Test
+
+- Run `./build.sh speed` or `./build.sh size`. Each runs `blood check`, `blood test`, the WASM build, and `verify.mjs`.
+- `verify.mjs` checks determinism, identical results at 60 Hz and 165 Hz rendering, no repeated events, matching previous transforms, and a p99 tick budget. Extend it with the game's own rules and set the budget for the target device.
+- Write `test "<module>: <behavior>" { ... }` cases for bounds, spawns, collisions, projectile hits, ammo and reload, and scoring.
+- Make sure a check can fail: assert that something was hit, spawned, or skipped before trusting a pass.
+- Stay headless: Node scripts and `headless: true` browsers only. Never automate the real cursor or trigger live Pointer Lock.
 
 ## Anti-Patterns
 
 - Editing the tick loop before `PARITY.md` exists.
-- Reallocating a buffer to grow capacity instead of sizing to the documented max.
-- Reimplementing movement, collision, or scoring in JS "temporarily".
-- Shrinking the map, changing camera distance, or dropping HUD panels to fit the simulation.
-- Adding `--export-memory` or `--all-features` to silence a build error.
-- Fixing a contract error by branching inside `requires` instead of rewriting the inequality.
+- Creating views before the last allocation, or growing a buffer at runtime.
+- Playing audio from a buffer whose count was not reset this frame.
+- Hard-coding 60 Hz for a game that ran at another rate.
+- Loosening parity tolerance to hide a behavior change.
+- Hand-writing SIMD or adding `@overflow(wrap)` without a before-and-after measurement.
