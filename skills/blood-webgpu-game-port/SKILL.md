@@ -16,7 +16,7 @@ The conversion is done only when all of these hold:
 - The player sees the same game: same maps, camera, controls, HUD panels, audio cues, and timings.
 - Parity tests compare the original tick against the Blood tick for a scripted run and pass.
 - `blood check`, `blood test`, WASM build validation, and headless browser smoke tests pass.
-- Frame pacing improves or holds, with no shader hitch on the first camera sweep.
+- Frame pacing improves or holds at display refresh (165 Hz target, never capped at 60 Hz), with no shader hitch on the first camera sweep.
 
 ## Migration Principles
 
@@ -105,7 +105,7 @@ Rules while porting:
 ## Step 6: Wire the WASM Module into the Game
 
 1. Load the built WASM once at boot and assert zero host imports with `WebAssembly.Module.imports(mod).length === 0`. Create typed-array views over the exported buffer pointers once and cache `memory.buffer`. Guard every view use with a detached-view check (`memory.buffer !== cachedBuffer` throws), and preallocate enough initial WASM memory pages that memory never grows at runtime. Wrap the views; never slice or copy them per frame.
-2. Each frame: write the input frame into `input_buf`, call `step` with the fixed 60 Hz accumulator, then read `instance_buf`, `tracer_buf`, `audio_buf`, `camera_buf`, and `stats_buf`.
+2. Each render frame at display refresh (165 Hz target): write the input frame into `input_buf`, advance the fixed 60 Hz accumulator, then read `instance_buf`, `tracer_buf`, `audio_buf`, `camera_buf`, and `stats_buf`. Never tie simulation steps to render frames or cap rendering at 60 Hz.
 3. Delete the JS tick implementation from the build path. The original stays only in `sandbox/reference/` for parity tests.
 4. Keep all UI, menus, audio playback, and persistence in JS. They consume exported state and events.
 
@@ -120,7 +120,7 @@ Apply `../webgpu-web-game-design/SKILL.md` without changing the look:
 5. Feed pooled tracers and particles from `tracer_buf`; keep original visuals, just pool them.
 6. For dense particle or bullet-heaven workloads, move updates to WebGPU compute via TSL and cap counts on the WebGL2 fallback so output matches the original.
 7. Update terrain only for dirty chunks from Blood, at most 4 chunks per frame, and recompute neighbor-edge normals so chunk seams do not appear. Keep LOD and culling thresholds identical to the original unless the change is visually neutral.
-8. Interpolate transforms between 60 Hz substeps using `prev` and `curr`; snap on respawn or teleport.
+8. Interpolate transforms between 60 Hz simulation substeps using `prev` and `curr` on every render frame at display refresh (165 Hz or higher); snap on respawn or teleport.
 9. Keep camera aspect, FOV, near, far, and frustum matrices in sync every frame from `camera_buf` and resize events.
 10. Leave HUD markup, CSS, tooltips, minimap, and audio wiring untouched. Only re-point them at the exported state.
 

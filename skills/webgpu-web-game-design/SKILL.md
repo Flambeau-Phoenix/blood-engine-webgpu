@@ -1,11 +1,11 @@
 ---
 name: webgpu-web-game-design
-description: Design, architect, and render 60 FPS Three.js WebGPU (three/webgpu) web games with WebGL2 fallback, smooth frame pacing, instanced batching, and solid camera/input/HUD UX. Use for WebGPURenderer setup, frame pacing, or web game polish. Pairs with blood-engine-web-sim.
+description: Design, architect, and render crisp 165 Hz+ Three.js WebGPU (three/webgpu) web games with WebGL2 fallback, smooth frame pacing, instanced batching, and solid camera/input/HUD UX. Use for WebGPURenderer setup, frame pacing, or web game polish. Pairs with blood-engine-web-sim.
 ---
 
 # WebGPU Web Game Design
 
-Build browser games on Three.js `WebGPURenderer` (`three/webgpu`) that hold 60 FPS, start without shader hitches, and feel finished. Works standalone or with `blood-engine-web-sim` supplying the CPU simulation.
+Build browser games on Three.js `WebGPURenderer` (`three/webgpu`) that hold the display's refresh rate (165 Hz on a 165 Hz display), start without shader hitches, and feel finished. Works standalone or with `blood-engine-web-sim` supplying the CPU simulation.
 
 ## 1. Renderer Stack and Fallback
 
@@ -13,10 +13,11 @@ Build browser games on Three.js `WebGPURenderer` (`three/webgpu`) that hold 60 F
 - Create one `WebGPURenderer` and `await renderer.init()` before building the scene graph. It falls back to WebGL2 automatically when WebGPU is unavailable.
 - Support `?webgl` in the URL to force the WebGL2 path and test both backends.
 - Keep simulation decoupled from rendering. The renderer reads state, interpolated transforms, and flat typed-array buffers, and writes an input frame each tick. Never read DOM or camera state inside simulation.
-- Drive the loop with `renderer.setAnimationLoop`. Run simulation on a fixed 60 Hz accumulator; render at display rate.
+- Drive the loop with `renderer.setAnimationLoop`. Render at the display's refresh rate, targeting 165 Hz on a 165 Hz monitor, and never cap rendering at 60 Hz. Run simulation on a fixed 60 Hz accumulator decoupled from render rate; render frames interpolate between simulation ticks.
 
 ## 2. Frame Pacing and Zero-Hitch Startup
 
+- **High-refresh pacing:** budget for 165 Hz (about 6.06 ms per frame), not 60 Hz (16.6 ms). Avoid frame-rate caps, `setTimeout(16)` loops, or skipping renders to match the 60 Hz tick. Let the display refresh drive `setAnimationLoop` and keep per-frame render work well under 6 ms. Test on a high-refresh display or Chromium with display refresh overridden when available.
 - **Pre-compile before frame 1:** call `renderer.compileAsync(scene, camera)` (or compile every material variant) during the loading screen so the first camera sweep does not stall on shader compilation.
 - **Warm every material variant:** spawn, show for zero frames, or precompile each shader used by FX, decals, terrain, and UI overlays.
 - **Interpolate:** keep `prev` and `curr` transforms per simulated entity; render at `lerp(prev, curr, accumulator / dt)`. Snap when teleporting or respawning.
